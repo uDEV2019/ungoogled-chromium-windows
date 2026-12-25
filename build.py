@@ -27,6 +27,9 @@ import patches
 from _common import ENCODING, USE_REGISTRY, ExtractorEnum, get_logger
 sys.path.pop(0)
 
+from collections import defaultdict
+from functools import reduce
+
 _ROOT_DIR = Path(__file__).resolve().parent
 _PATCH_BIN_RELPATH = Path('third_party/git/usr/bin/patch.exe')
 _BUILD_TIMEOUT_EXIT_CODE = 124
@@ -198,7 +201,7 @@ def main():
             exit(1)
 
         # Prune binaries
-        pruning_list = (_ROOT_DIR / 'ungoogled-chromium' / 'pruning.list') if args.tarball else (_ROOT_DIR  / 'pruning.list')
+        pruning_list = (_ROOT_DIR / 'ungoogled-chromium' / 'pruning.list') if args.tarball else (_ROOT_DIR / 'pruning.list')
         unremovable_files = prune_binaries.prune_files(
             source_tree,
             pruning_list.read_text(encoding=ENCODING).splitlines()
@@ -234,7 +237,7 @@ def main():
         )
 
         # Substitute domains
-        domain_substitution_list = (_ROOT_DIR / 'ungoogled-chromium' / 'domain_substitution.list') if args.tarball else (_ROOT_DIR  / 'domain_substitution.list')
+        domain_substitution_list = (_ROOT_DIR / 'ungoogled-chromium' / 'domain_substitution.list') if args.tarball else (_ROOT_DIR / 'domain_substitution.list')
         domain_substitution.apply_substitution(
             _ROOT_DIR / 'ungoogled-chromium' / 'domain_regex.list',
             domain_substitution_list,
@@ -326,29 +329,230 @@ def main():
             sys.executable,
             'tools\\rust\\build_bindgen.py', '--skip-test')
 
-    # Build Crubit's cc_bindings_from_rs (rust_crubit_root in flags.windows.gn)
+    # Build Crubit's cc_bindings_from_rs and rs_bindings_from_cc (rust_crubit_root in flags.windows.gn)
     CRUBIT_ROOT = Path('third_party', 'rust-toolchain', 'crubit')
-    CRUBIT_EXE = CRUBIT_ROOT / 'bin' / 'cc_bindings_from_rs.exe'
-    if not args.ci or not CRUBIT_EXE.exists():
+    CRUBIT_CC_FROM_RS_EXE = CRUBIT_ROOT / 'bin' / 'cc_bindings_from_rs.exe'
+    CRUBIT_RS_FROM_CC_EXE = CRUBIT_ROOT / 'bin' / 'rs_bindings_from_cc.exe'
+    if not args.ci or not CRUBIT_CC_FROM_RS_EXE.exists() or not CRUBIT_RS_FROM_CC_EXE.exists():
+        crubit_src = CRUBIT_ROOT / 'lib' / 'third_party' / 'crubit'
+
+        crubit_patches = [
+            # Fix explicit DenseMap initialization across all headers under rs_bindings_from_cc
+            ('rs_bindings_from_cc/**/*.h', r'(?m)^([ \t]+llvm::DenseMap<[^;]+?>\s+\w+)(?:\s*=\s*\{\})?\s*;', r'\1{};'),
+            # Fix explicit DenseMap default argument (generate_bindings_and_metadata.h:42)
+            ('rs_bindings_from_cc/generate_bindings_and_metadata.h', r'(virtual_headers_contents_for_testing)\s*=\s*\{\}\s*\)', r'\1 = decltype(\1)())'),
+            # Fix Clang API mismatch (macro_constants.cc:358)
+            ('rs_bindings_from_cc/macro_constants.cc', r'expr->isCXX11ConstantExpr\(ast_context, value\)', r'expr->isCXX11ConstantExpr(ast_context, &value)'),
+            # Fix missing RetainCommentsFromSystemHeaders on older clang::CommentOptions (importer.cc:1571)
+            ('rs_bindings_from_cc/importer.cc', r'comment_options\.RetainCommentsFromSystemHeaders', 'false'),
+            # Fix non-static ASTContext::isPFPField in older Clang headers (function.cc:400, 484)
+            ('rs_bindings_from_cc/importers/function.cc', r'clang::ASTContext::isPFPField\((\w+)\)', r'\1->getASTContext().isPFPField(\1)'),
+            # Fix rustc_middle API change (terminator() method -> terminator field)
+            ('cc_bindings_from_rs/generate_bindings/generate_function.rs', r'bb\.terminator\(\)\.kind', 'bb.terminator.kind'),
+        ]
+
+        file_rules = defaultdict(list)
+        for glob_pat, pattern, repl in crubit_patches:
+            rx = re.compile(pattern)
+            for f in filter(Path.is_file, crubit_src.glob(glob_pat)):
+                file_rules[f].append((rx, repl))
+
+        for f, rules in file_rules.items():
+            if (patched := reduce(lambda s, r: r[0].sub(r[1], s), rules, text := f.read_text(encoding=ENCODING))) != text:
+                f.write_text(patched, encoding=ENCODING)
+
         rust_bin = Path('third_party', 'rust-toolchain', 'bin').resolve()
+        llvm_root = Path('third_party', 'llvm-build', 'Release+Asserts').resolve()
+        llvm_bin = llvm_root / 'bin'
+        clang_cl = llvm_bin / 'clang-cl.exe'
+        lld_link = llvm_bin / 'lld-link.exe'
         crubit_target = Path('out', 'crubit').resolve()
+
+        # Windows Crubit setup: use clang-cl, lld-link, deprecation suppression, and static CRT
+        base_rustflags = f'-Clinker={lld_link} -Ctarget-feature=+crt-static'
+        base_cxxflags = '/D_CRT_SECURE_NO_DEPRECATE'
+
         crubit_env = dict(os.environ)
+        crubit_env['PATH'] = f"{rust_bin};{llvm_bin};{crubit_env.get('PATH', '')}"
+        crubit_env['CC'] = str(clang_cl)
+        crubit_env['CXX'] = str(clang_cl)
+        crubit_env['CFLAGS'] = base_cxxflags
+        crubit_env['CXXFLAGS'] = base_cxxflags
         crubit_env['RUSTC'] = str(rust_bin / 'rustc.exe')
         crubit_env['CARGO_HOME'] = str(crubit_target / 'cargo_home')
-        # Link the C runtime statically like rustc.exe, so no VCRUNTIME140.dll is needed
-        crubit_env['RUSTFLAGS'] = '-Ctarget-feature=+crt-static'
-        _run_build_process(
-            str(rust_bin / 'cargo.exe'), 'build', '--release', '--locked',
-            '-p', 'cc_bindings_from_rs', '--bin', 'cc_bindings_from_rs',
-            '--manifest-path', str((CRUBIT_ROOT / 'lib' / 'third_party' / 'crubit' / 'Cargo.toml').resolve()),
-            '--target-dir', str(crubit_target),
-            env=crubit_env)
-        CRUBIT_EXE.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(crubit_target / 'release' / 'cc_bindings_from_rs.exe', CRUBIT_EXE)
-        # Windows has no rpath: put rustc_driver-*.dll (and its deps) next to the exe
+        crubit_env['LIBCLANG_PATH'] = str(llvm_bin)
+        crubit_env['RUSTFLAGS'] = base_rustflags
+        manifest_path = str((crubit_src / 'Cargo.toml').resolve())
+
+        # first step: Build cc_bindings_from_rs
+        if not args.ci or not CRUBIT_CC_FROM_RS_EXE.exists():
+            _run_build_process(
+                str(rust_bin / 'cargo.exe'), 'build', '--release', '--locked',
+                '-p', 'cc_bindings_from_rs', '--bin', 'cc_bindings_from_rs',
+                '--manifest-path', manifest_path,
+                '--target-dir', str(crubit_target),
+                env=crubit_env)
+            CRUBIT_CC_FROM_RS_EXE.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(crubit_target / 'release' / 'cc_bindings_from_rs.exe', CRUBIT_CC_FROM_RS_EXE)
+
+        # second step: Build rs_bindings_from_cc
+        if not args.ci or not CRUBIT_RS_FROM_CC_EXE.exists():
+            # Ensure LLVM/Clang static libs exist (required by status_sys / clang_sys)
+            if not (llvm_root / 'lib').exists() or not (llvm_root / 'include').exists():
+                _run_build_process(
+                    sys.executable, 'tools\\clang\\scripts\\build.py',
+                    '--without-android', '--without-fuchsia', '--skip-checkout')
+
+            # Build Abseil statically via CMake using Chromium's bundled third_party/abseil-cpp
+            absl_src = Path('third_party', 'abseil-cpp').resolve()
+            absl_build = crubit_target / 'absl-build'
+            absl_install = crubit_target / 'absl-install'
+            if not (absl_install / 'lib').exists():
+                absl_build.mkdir(parents=True, exist_ok=True)
+                _run_build_process(
+                    'cmake', '-G', 'Ninja',
+                    f'-DCMAKE_MAKE_PROGRAM={Path("third_party/ninja/ninja.exe").resolve()}',
+                    f'-DCMAKE_C_COMPILER={clang_cl}',
+                    f'-DCMAKE_CXX_COMPILER={clang_cl}',
+                    '-DCMAKE_BUILD_TYPE=Release',
+                    '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded',
+                    '-DABSL_MSVC_STATIC_RUNTIME=ON',
+                    '-DABSL_PROPAGATE_CXX_STD=ON',
+                    '-DCMAKE_CXX_STANDARD=20',
+                    f'-DCMAKE_INSTALL_PREFIX={absl_install}',
+                    str(absl_src),
+                    cwd=str(absl_build))
+                _run_build_process('cmake', '--build', '.', '--target', 'install', cwd=str(absl_build))
+
+            # Build zlib.lib directly via clang-cl & llvm-lib (LLVMSupport requires standard unprefixed zlib symbols)
+            zlib_src = Path('third_party', 'zlib').resolve()
+            zlib_build = crubit_target / 'zlib-build'
+            chromeconf_override = zlib_build / 'chromeconf.h'
+            marker = '/* unprefixed-copied */'
+            if not (zlib_build / 'zlib.lib').exists() or not chromeconf_override.exists() or marker not in chromeconf_override.read_text(encoding=ENCODING):
+                shutil.rmtree(zlib_build, ignore_errors=True)
+                zlib_build.mkdir(parents=True, exist_ok=True)
+                for h_file in zlib_src.glob('*.h'):
+                    shutil.copy2(h_file, zlib_build / h_file.name)
+                chromeconf_override.write_text(f'{marker}\n', encoding=ENCODING)
+                zlib_c_files = []
+                for c_file in zlib_src.glob('*.c'):
+                    if (
+                        not c_file.name.startswith((
+                            'gz', 'infback', 'example', 'minigzip',
+                            'cpu_features', 'crc_folding', 'adler32_simd',
+                            'crc32_simd', 'inflate_chunk_simd'
+                        ))
+                        and '_simd' not in c_file.name
+                    ):
+                        dst_c = zlib_build / c_file.name
+                        shutil.copy2(c_file, dst_c)
+                        zlib_c_files.append(dst_c.name)
+                _run_build_process(
+                    str(clang_cl), '/c', '/O2', '/MT',
+                    '/DNO_GZCOMPRESS', '/DNO_GZIP',
+                    '/D_CRT_SECURE_NO_DEPRECATE',
+                    f'/I{zlib_build}', f'/I{zlib_src}',
+                    *zlib_c_files,
+                    cwd=str(zlib_build))
+                _run_build_process(
+                    str(llvm_bin / 'llvm-lib.exe'), '/OUT:zlib.lib', '*.obj',
+                    cwd=str(zlib_build))
+
+            # Build zstd.lib directly via clang-cl & llvm-lib (LLVMSupport requires zstd symbols)
+            zstd_src = Path('third_party', 'zstd', 'src', 'lib').resolve()
+            zstd_build = crubit_target / 'zstd-build'
+            if not (zstd_build / 'zstd.lib').exists():
+                shutil.rmtree(zstd_build, ignore_errors=True)
+                zstd_build.mkdir(parents=True, exist_ok=True)
+                zstd_c_files = [
+                    f for f in zstd_src.rglob('*.c')
+                    if 'deprecated' not in f.parts and 'legacy' not in f.parts
+                ]
+                _run_build_process(
+                    str(clang_cl), '/c', '/O2', '/MT',
+                    '/DZSTD_DISABLE_ASM', '/D_CRT_SECURE_NO_DEPRECATE',
+                    f'/I{zstd_src}', f'/I{zstd_src / "common"}',
+                    *map(str, zstd_c_files),
+                    cwd=str(zstd_build))
+                _run_build_process(
+                    str(llvm_bin / 'llvm-lib.exe'), '/OUT:zstd.lib', '*.obj',
+                    cwd=str(zstd_build))
+
+            # Build libxml2 directly via clang-cl & llvm-lib (for LLVM static linking)
+            libxml_src = Path('third_party', 'libxml', 'src').resolve()
+            libxml_win = Path('third_party', 'libxml', 'win32').resolve()
+            libxml_build = crubit_target / 'libxml-build'
+            if not (libxml_build / 'libxml2s.lib').exists():
+                shutil.rmtree(libxml_build, ignore_errors=True)
+                (libxml_build / 'libxml').mkdir(parents=True, exist_ok=True)
+                xmlversion = (libxml_win / 'include' / 'libxml' / 'xmlversion.h').read_text(encoding='utf-8')
+                xmlversion = xmlversion.replace('#define LIBXML_ICU_ENABLED', '/* #undef LIBXML_ICU_ENABLED */')
+                (libxml_build / 'libxml' / 'xmlversion.h').write_text(xmlversion, encoding='utf-8')
+                libxml_c_files = [
+                    f for f in libxml_src.glob('*.c')
+                    if not f.name.startswith(('test', 'run', 'xmllint', 'xmlcatalog', 'lintmain'))
+                ]
+                _run_build_process(
+                    str(clang_cl), '/c', '/O2', '/MT',
+                    '/DLIBXML_STATIC', '/D_CRT_SECURE_NO_DEPRECATE',
+                    f'/I{libxml_build}', f'/I{libxml_win}',
+                    f'/I{libxml_win / "include"}', f'/I{libxml_src / "include"}',
+                    *map(str, libxml_c_files),
+                    cwd=str(libxml_build))
+                _run_build_process(
+                    str(llvm_bin / 'llvm-lib.exe'), '/OUT:libxml2s.lib', '*.obj',
+                    cwd=str(libxml_build))
+
+            rs_env = dict(crubit_env)
+            rs_env['CLANG_INCLUDE_PATH'] = str(llvm_root / 'include')
+            rs_env['CLANG_LIB_STATIC_PATH'] = str(llvm_root / 'lib')
+            rs_env['ABSL_INCLUDE_PATH'] = str(absl_install / 'include')
+            rs_env['ABSL_LIB_STATIC_PATH'] = str(absl_install / 'lib')
+            rs_cxxflags = (
+                f'{base_cxxflags} /I{zlib_src} /I{zlib_build} '
+                '-DCRUBIT_LLVM_DEV_DATE=20260715 -DCLANG_BUILD_STATIC -DLLVM_BUILD_STATIC'
+            )
+            rs_env['CFLAGS'] = rs_cxxflags
+            rs_env['CXXFLAGS'] = rs_cxxflags
+            rs_env['RUSTFLAGS'] = (
+                f'{base_rustflags} '
+                f'-Clink-arg=/LIBPATH:{zlib_build} '
+                f'-Clink-arg=/LIBPATH:{zstd_build} '
+                f'-Clink-arg=/LIBPATH:{libxml_build} '
+                '-Clink-arg=libxml2s.lib '
+                '-Clink-arg=zlib.lib '
+                '-Clink-arg=zstd.lib '
+                '-Clink-arg=version.lib '
+                '-Clink-arg=advapi32.lib '
+                '-Clink-arg=shell32.lib '
+                '-Clink-arg=ole32.lib '
+                '-Clink-arg=uuid.lib '
+                '-Clink-arg=ws2_32.lib '
+                '-Clink-arg=ntdll.lib '
+                '-Clink-arg=psapi.lib '
+                '-Clink-arg=dbghelp.lib '
+                '-Clink-arg=/NODEFAULTLIB:msvcrt.lib '
+                '-Clink-arg=/NODEFAULTLIB:msvcrtd.lib'
+            )
+
+            _run_build_process(
+                str(rust_bin / 'cargo.exe'), 'build', '--release', '--locked',
+                '-p', 'rs_bindings_from_cc', '--bin', 'rs_bindings_from_cc',
+                '--manifest-path', manifest_path,
+                '--target-dir', str(crubit_target),
+                env=rs_env)
+            CRUBIT_RS_FROM_CC_EXE.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(crubit_target / 'release' / 'rs_bindings_from_cc.exe', CRUBIT_RS_FROM_CC_EXE)
+
+        # Windows has no rpath: put rustc_driver-*.dll and libclang.dll next to the exes
         for dll in rust_bin.glob('*.dll'):
-            shutil.copy2(dll, CRUBIT_EXE.parent / dll.name)
-        subprocess.run([str(CRUBIT_EXE), '--help'], stdout=subprocess.DEVNULL, check=True)
+            shutil.copy2(dll, CRUBIT_ROOT / 'bin' / dll.name)
+        for dll in llvm_bin.glob('*.dll'):
+            shutil.copy2(dll, CRUBIT_ROOT / 'bin' / dll.name)
+
+        subprocess.run([str(CRUBIT_CC_FROM_RS_EXE), '--help'], stdout=subprocess.DEVNULL, check=True)
+        subprocess.run([str(CRUBIT_RS_FROM_CC_EXE), '--help'], stdout=subprocess.DEVNULL, check=True)
 
     # Ninja commandline
     ninja_commandline = ['third_party\\ninja\\ninja.exe']
